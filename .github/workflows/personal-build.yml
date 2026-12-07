@@ -1,0 +1,85 @@
+name: Personal build
+
+# Every Monday, check MaintainTeam/Hypatia for new code. If it changed since
+# the last release here, build it, sign it with our own key and publish a
+# GitHub Release that Obtainium can install on the phone.
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        type: boolean
+        description: 'Build even if upstream has not changed'
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM: https://github.com/MaintainTeam/Hypatia.git
+      UPSTREAM_BRANCH: stable
+    steps:
+      - name: Get upstream source
+        id: src
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_BRANCH" "$UPSTREAM" upstream
+          sha=$(git -C upstream rev-parse --short=7 HEAD)
+          version=$(grep 'versionName' upstream/app/build.gradle | head -1 | awk -F'"' '{print $2}')
+          tag="v${version}-${sha}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Upstream unchanged ($tag already released), nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK
+        if: steps.src.outputs.skip == 'false'
+        uses: actions/setup-java@v5
+        with:
+          java-version: 21
+          distribution: temurin
+          cache: gradle
+
+      - name: Build release APK
+        if: steps.src.outputs.skip == 'false'
+        working-directory: upstream
+        run: |
+          # versionCode must always go up so Android accepts the update.
+          ./gradlew assembleRelease \
+            -DpackageSuffix=.personal \
+            -DversionCodeOverride=$((100000 + ${{ github.run_number }})) \
+            -DversionNameSuffix=-personal
+
+      - name: Sign APK
+        if: steps.src.outputs.skip == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir out
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/key.jks"
+          bt=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          apk="out/hypatia-personal-${{ steps.src.outputs.tag }}.apk"
+          "$ANDROID_HOME/build-tools/$bt/apksigner" sign \
+            --ks "$RUNNER_TEMP/key.jks" --ks-pass env:KEYSTORE_PASSWORD \
+            --out "$apk" upstream/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$ANDROID_HOME/build-tools/$bt/apksigner" verify "$apk"
+          rm "$RUNNER_TEMP/key.jks"
+          (cd out && sha256sum *.apk > checksums.txt)
+
+      - name: Publish release
+        if: steps.src.outputs.skip == 'false'
+        run: |
+          tag="${{ steps.src.outputs.tag }}"
+          gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" out/*.apk out/checksums.txt -R "$GITHUB_REPOSITORY" \
+            --title "Hypatia ${{ steps.src.outputs.version }} (personal build $tag)" \
+            --notes "Automatic build of MaintainTeam/Hypatia ${{ steps.src.outputs.version }}, upstream commit ${tag##*-}. Signed with the personal key."
